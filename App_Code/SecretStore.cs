@@ -3,6 +3,7 @@ using System.Configuration;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Web;
 using System.Web.Script.Serialization;
 
@@ -32,59 +33,130 @@ public static class SecretStore
         }
     }
 
-    public static string Create(string plaintext, TimeSpan ttl)
+    public static int MaxViewsFromConfig
     {
+        get
+        {
+            int v;
+            if (int.TryParse(ConfigurationManager.AppSettings["MaxViews"], out v) && v >= 1)
+                return v;
+            return 1;
+        }
+    }
+
+    public static string Create(string plaintext, TimeSpan ttl, int? maxViews = null)
+    {
+        int mv = maxViews ?? MaxViewsFromConfig;
+        if (mv < 1) mv = 1;
+
         string id = Guid.NewGuid().ToString("N");
         var payload = new SecretPayload
         {
             ExpiresUnix = ToUnix(DateTime.UtcNow.Add(ttl)),
-            Data = Encrypt(plaintext)
+            Data = Encrypt(plaintext),
+            ViewCount = 0,
+            MaxViews = mv
         };
         string json = new JavaScriptSerializer().Serialize(payload);
 
         string path = Path.Combine(SecretsDir, id + ".secret");
         string tmp = path + ".tmp";
-        File.WriteAllText(tmp, json, Encoding.UTF8);
+        // UTF8Encoding(false) не пишет BOM
+        File.WriteAllText(tmp, json, new UTF8Encoding(false));
         File.Move(tmp, path);
         return id;
     }
 
-    // Атомарно забирает секрет. Возвращает null, если его нет, он истёк или уже был забран.
-    public static string Take(string id)
+    public static TakeResult Take(string id)
     {
-        if (!IsValidId(id)) return null;
+        if (!IsValidId(id)) { return null; }
 
         string path = Path.Combine(SecretsDir, id + ".secret");
-        if (!File.Exists(path)) return null;
 
-        // Захватываем файл: если кто-то параллельно уже сделал Move — упадёт.
-        string claimed = Path.Combine(SecretsDir, id + ".claimed_" + Guid.NewGuid().ToString("N"));
+        FileStream fs = OpenWithRetry(path);
+        if (fs == null) { return null; }
+
+        bool deleteAfter = false;
         try
         {
-            File.Move(path, claimed);
-        }
-        catch (IOException) { return null; }
-        catch (UnauthorizedAccessException) { return null; }
-
-        try
-        {
-            string json = File.ReadAllText(claimed, Encoding.UTF8);
+            string json = ReadAll(fs);
             var payload = new JavaScriptSerializer().Deserialize<SecretPayload>(json);
-            if (payload == null) return null;
-            if (payload.ExpiresUnix < ToUnix(DateTime.UtcNow)) return null;
-            return Decrypt(payload.Data);
+            if (payload == null) { return null; }
+
+            long now = ToUnix(DateTime.UtcNow);
+            if (payload.ExpiresUnix <= now) { deleteAfter = true; return null; }
+
+            int maxViews = payload.MaxViews > 0 ? payload.MaxViews : 1;
+            if (payload.ViewCount >= maxViews) { deleteAfter = true; return null; }
+
+            string plaintext = Decrypt(payload.Data);
+            payload.ViewCount++;
+            payload.MaxViews = maxViews;
+            int remaining = maxViews - payload.ViewCount;
+            deleteAfter = remaining == 0;
+
+            WriteAll(fs, new JavaScriptSerializer().Serialize(payload));
+
+            var result = new TakeResult
+            {
+                Secret = plaintext,
+                RemainingViews = remaining,
+                MaxViews = maxViews,
+                ExpiresUnix = payload.ExpiresUnix
+            };
+            return result;
         }
-        catch
+        catch (Exception)
         {
             return null;
         }
         finally
         {
-            try { File.Delete(claimed); } catch { /* ignore */ }
+            fs.Dispose();
+            if (deleteAfter)
+            {
+                try { File.Delete(path); } catch { /* ignore */ }
+            }
         }
     }
 
-    // Удаляет просроченные/подвисшие файлы. Вызывается лениво из Create.
+    private static FileStream OpenWithRetry(string path)
+    {
+        for (int i = 0; i < 40; i++)
+        {
+            try
+            {
+                return new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+            catch (IOException) { Thread.Sleep(25); }
+        }
+        return null;
+    }
+
+    private static string ReadAll(FileStream fs)
+    {
+        // StreamReader автоматически определяет и удаляет BOM.
+        // leaveOpen: true — чтобы не закрыть переданный FileStream до записи.
+        fs.Position = 0;
+        using (var reader = new StreamReader(fs, Encoding.UTF8, true, 1024, true))
+        {
+            return reader.ReadToEnd();
+        }
+    }
+
+    private static void WriteAll(FileStream fs, string text)
+    {
+        // Encoding.UTF8.GetBytes не добавляет BOM.
+        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        fs.Position = 0;
+        fs.SetLength(0);
+        fs.Write(bytes, 0, bytes.Length);
+        fs.Flush();
+    }
+
     public static void CleanupExpired()
     {
         long now = ToUnix(DateTime.UtcNow);
@@ -92,13 +164,22 @@ public static class SecretStore
         {
             try
             {
+                // Используем File.ReadAllText для автоматического удаления BOM
                 string json = File.ReadAllText(f, Encoding.UTF8);
                 var p = new JavaScriptSerializer().Deserialize<SecretPayload>(json);
-                if (p == null || p.ExpiresUnix < now) File.Delete(f);
+                if (p == null || p.ExpiresUnix <= now)
+                {
+                    File.Delete(f);
+                    continue;
+                }
+                int mv = p.MaxViews > 0 ? p.MaxViews : 1;
+                if (p.ViewCount >= mv) File.Delete(f);
             }
-            catch { /* ignore */ }
+            catch (IOException) { /* Файл занят или удалён другим запросом. */ }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { /* Не удалять данные при ошибке чтения. */ }
+            catch (InvalidOperationException) { }
         }
-        // подчищаем подвисшие claimed-файлы старше суток
         foreach (string f in Directory.GetFiles(SecretsDir, "*.claimed_*"))
         {
             try
@@ -162,5 +243,15 @@ public static class SecretStore
     {
         public long ExpiresUnix { get; set; }
         public string Data { get; set; }
+        public int ViewCount { get; set; }
+        public int MaxViews { get; set; }
+    }
+
+    public class TakeResult
+    {
+        public string Secret;
+        public int RemainingViews;
+        public int MaxViews;
+        public long ExpiresUnix;
     }
 }

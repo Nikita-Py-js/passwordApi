@@ -140,7 +140,7 @@ curl -i -X POST https://your-domain.example/Api.ashx \
 curl -sS -X POST https://your-domain.example/Api.ashx \
   -H "X-Api-Key: $PW_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"secret":"smoke","ttl":5}'
+  -d '{"secret":"smoke","ttl":5,"maxViews":1}'
 
 # 3. Открыть url → увидеть пароль
 # 4. Открыть повторно → 404

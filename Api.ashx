@@ -28,6 +28,7 @@ public class ApiHandler : IHttpHandler
 
         string secret = null;
         int? ttlFromBody = null;
+        string requestedViews = null;
 
         string contentType = (ctx.Request.ContentType ?? "").ToLowerInvariant();
         if (contentType.Contains("application/json"))
@@ -42,6 +43,8 @@ public class ApiHandler : IHttpHandler
                     if (dict != null)
                     {
                         if (dict.ContainsKey("secret")) secret = Convert.ToString(dict["secret"]);
+                        if (dict.ContainsKey("maxViews"))
+                            requestedViews = Convert.ToString(dict["maxViews"]);
                         if (dict.ContainsKey("ttl"))
                         {
                             int v;
@@ -59,6 +62,7 @@ public class ApiHandler : IHttpHandler
         else
         {
             secret = ctx.Request.Form["secret"];
+            requestedViews = ctx.Request.Form["maxViews"];
             int v;
             if (int.TryParse(ctx.Request.Form["ttl"], out v)) ttlFromBody = v;
         }
@@ -82,9 +86,22 @@ public class ApiHandler : IHttpHandler
         if (ttl <= 0) ttl = defaultTtl;
         if (ttl > maxTtl) ttl = maxTtl;
 
+        int maxViews = SecretStore.MaxViewsFromConfig;
+
+        if (requestedViews != null)
+        {
+            int requested;
+            if (!int.TryParse(requestedViews, out requested) || requested < 1)
+            {
+                Fail(ctx, 400, "maxViews должно быть положительным целым числом");
+                return;
+            }
+            maxViews = Math.Min(requested, maxViews);
+        }
+
         SecretStore.CleanupExpired();
 
-        string id = SecretStore.Create(secret, TimeSpan.FromMinutes(ttl));
+        string id = SecretStore.Create(secret, TimeSpan.FromMinutes(ttl), maxViews);
 
         string baseUrl = ConfigurationManager.AppSettings["BaseUrl"];
         if (string.IsNullOrEmpty(baseUrl))
@@ -99,7 +116,8 @@ public class ApiHandler : IHttpHandler
             url = baseUrl + "/View.ashx?id=" + id,
             id = id,
             expiresMinutes = ttl,
-            expiresAtUtc = DateTime.UtcNow.AddMinutes(ttl).ToString("o")
+            expiresAtUtc = DateTime.UtcNow.AddMinutes(ttl).ToString("o"),
+            maxViews = maxViews
         };
         WriteJson(ctx, new JavaScriptSerializer().Serialize(result));
     }
