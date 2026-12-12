@@ -1,0 +1,23 @@
+﻿name: Publish passwordApi v1.3.0
+on:
+  push:
+    branches: [codex/publish-v1.3.0]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish checked assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: artifacts
+        run: |
+          sha256sum --check <<'EOF'
+          f6c9587ba93822718c868d0f1af47dd0bb829a805fd9b91f6356cc78cc3d3c33  passwordApi-IIS-1.3.0.zip
+          EOF
+          gh release create v1.3.0 --verify-tag --latest --title "passwordApi 1.3.0" --notes 'Настраиваемый лимит просмотров и срок действия ссылок. При обновлении сохраните Web.config и App_Data, добавьте MaxViews в appSettings. В комплекте IIS файл Web.config.example предназначен для новой установки.' passwordApi-IIS-1.3.0.zip
